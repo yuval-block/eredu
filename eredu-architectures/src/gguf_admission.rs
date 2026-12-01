@@ -103,7 +103,8 @@ fn canonical_tensor_mapping(
         GgufModelConfig::Qwen(args) => checkpoint.translated_outputs(|name| {
             crate::qwen::translate_gguf_weight_name(name, args.is_moe())
         }),
-        GgufModelConfig::QwenHybrid(_) => {
+        GgufModelConfig::QwenHybrid(args) => {
+            let checkpoint = args.prepared_checkpoint.as_deref().unwrap_or(checkpoint);
             checkpoint.translated_outputs(crate::qwen::hybrid::translate_gguf_weight_name)
         }
     };
@@ -426,8 +427,27 @@ fn resolve_family(
             Ok((GgufModelConfig::Qwen(args), plan, None))
         }
         GgufArchitecture::Qwen35 | GgufArchitecture::Qwen35Moe | GgufArchitecture::Qwen3Next => {
-            let parsed = crate::qwen::hybrid::model_args_from_gguf_catalog(checkpoint, &metadata)
-                .map_err(|error| error.to_string())?;
+            let mut parsed =
+                crate::qwen::hybrid::model_args_from_gguf_catalog(checkpoint, &metadata)
+                    .map_err(|error| error.to_string())?;
+            // A grouped value-head permutation across a GGML block silently
+            // splits encoded blocks; those tensors must be decoded to scalars
+            // before the recipe reorders them.
+            let decoded =
+                crate::qwen::hybrid::gguf_head_straddle_decode_list(&parsed.text, checkpoint)?;
+            parsed.prepared_checkpoint = if decoded.is_empty() {
+                None
+            } else {
+                Some(std::sync::Arc::new(
+                    checkpoint
+                        .clone()
+                        .into_tensor_representation(
+                            decoded,
+                            eredu_gguf::QuantizedTensorRepresentation::DecodedF32,
+                        )
+                        .map_err(|error| error.to_string())?,
+                ))
+            };
             let plan = crate::qwen::hybrid::gguf_plan(&parsed.text)?;
             Ok((GgufModelConfig::QwenHybrid(parsed), plan, None))
         }

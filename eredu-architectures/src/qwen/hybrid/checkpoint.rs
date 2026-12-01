@@ -373,6 +373,88 @@ pub fn expert_residency_catalog<C: RecipeCatalog + ?Sized>(
         .map_err(|error| error.to_string())
 }
 
+/// Physical GGUF tensors whose grouped value-head permutation cannot stay
+/// block-aligned. `add_gguf_unit_transforms` permutes only whole rows for
+/// `in_proj_*` and `conv1d` (each row is a whole number of storage blocks), but
+/// `out_proj` groups heads along the packed innermost axis: one head slice
+/// there must cover a whole number of GGML blocks, whether the tensor stays
+/// `Encoded` or expands into packed `Affine`/`MxFp4` weights and companions, or
+/// the permutation splits blocks. Mirrors the qwen4_exp rule: a head
+/// permutation across a GGML block requires scalar decoding before reordering,
+/// while whole-block permutations keep quantized weights and companions.
+/// Returns physical tensor names to reopen as decoded F32.
+pub fn gguf_head_straddle_decode_list(
+    config: &HybridConfig,
+    checkpoint: &eredu_gguf::Checkpoint,
+) -> Result<Vec<String>, String> {
+    // Qwen3-Next units return before the packed-axis out_proj permutation, and
+    // its remaining transforms move whole rows.
+    if config.variant == HybridVariant::Qwen3Next {
+        return Ok(Vec::new());
+    }
+    let key_heads = usize::try_from(config.linear_num_key_heads)
+        .map_err(|_| "invalid Qwen hybrid linear key-head count".to_string())?;
+    let value_heads = usize::try_from(config.linear_num_value_heads)
+        .map_err(|_| "invalid Qwen hybrid linear value-head count".to_string())?;
+    // The recipe is an identity (or rejects the geometry) in these cases; no
+    // bytes move, so no decoding is required.
+    if key_heads == 0
+        || value_heads == 0
+        || key_heads == 1
+        || key_heads == value_heads
+        || !value_heads.is_multiple_of(key_heads)
+    {
+        return Ok(Vec::new());
+    }
+    let target_layers = usize::try_from(config.num_hidden_layers)
+        .map_err(|_| "invalid Qwen hybrid layer count".to_string())?;
+    let prediction_layers = usize::try_from(config.mtp_num_hidden_layers)
+        .map_err(|_| "invalid Qwen hybrid prediction layer count".to_string())?;
+    let mut decoded = Vec::new();
+    for flat in 0..(target_layers + prediction_layers) {
+        let physical_root = if flat < target_layers {
+            format!("blk.{flat}")
+        } else {
+            format!("mtp.layers.{}", flat - target_layers)
+        };
+        let name = format!("{physical_root}.ssm_out.weight");
+        let Some(tensor) = checkpoint
+            .tensors()
+            .find(|tensor| tensor.descriptor().name == name)
+        else {
+            continue;
+        };
+        let descriptor = tensor.descriptor();
+        let (block_values, _) = descriptor
+            .ggml_type
+            .block_and_bytes()
+            .map_err(|error| format!("GGUF block geometry for tensor {name:?}: {error}"))?;
+        let block_values = usize::try_from(block_values)
+            .map_err(|_| format!("GGUF block length for tensor {name:?} exceeds usize"))?;
+        // Dense and scalar-row storage permute value-aligned bytes exactly.
+        if block_values <= 1 {
+            continue;
+        }
+        let row_values = usize::try_from(
+            *descriptor
+                .row_major_shape()
+                .last()
+                .ok_or_else(|| format!("GGUF tensor {name:?} has no columns"))?,
+        )
+        .map_err(|_| format!("GGUF tensor {name:?} column count exceeds usize"))?;
+        if !row_values.is_multiple_of(value_heads) {
+            return Err(format!(
+                "GGUF tensor {name:?} column count {row_values} is not divisible by {value_heads} value heads"
+            ));
+        }
+        let head_values = row_values / value_heads;
+        if !head_values.is_multiple_of(block_values) {
+            decoded.push(name);
+        }
+    }
+    Ok(decoded)
+}
+
 fn add_gguf_unit_transforms(
     recipes: &mut BTreeMap<String, DerivedWeightRecipe>,
     store: &(impl eredu_checkpoint::recipe::ArtifactCatalog + ?Sized),
@@ -447,12 +529,22 @@ fn add_gguf_unit_transforms(
     }
     for suffix in [
         "linear_attn.in_proj_qkv.weight",
+        "linear_attn.in_proj_qkv.scales",
+        "linear_attn.in_proj_qkv.biases",
         "linear_attn.in_proj_z.weight",
+        "linear_attn.in_proj_z.scales",
+        "linear_attn.in_proj_z.biases",
         "linear_attn.in_proj_a.weight",
+        "linear_attn.in_proj_a.scales",
+        "linear_attn.in_proj_a.biases",
         "linear_attn.in_proj_b.weight",
+        "linear_attn.in_proj_b.scales",
+        "linear_attn.in_proj_b.biases",
         "linear_attn.dt_bias",
         "linear_attn.A_log",
         "linear_attn.out_proj.weight",
+        "linear_attn.out_proj.scales",
+        "linear_attn.out_proj.biases",
     ] {
         let name = format!("{root}.{suffix}");
         let Ok(metadata) = store.source_metadata(&name) else {
@@ -461,8 +553,8 @@ fn add_gguf_unit_transforms(
         let base = recipes
             .remove(&name)
             .unwrap_or_else(|| DerivedWeightRecipe::source(name.clone(), TensorSelection::Full));
-        let axis = usize::from(suffix == "linear_attn.out_proj.weight");
-        let prefix = if suffix == "linear_attn.in_proj_qkv.weight" {
+        let axis = usize::from(suffix.starts_with("linear_attn.out_proj."));
+        let prefix = if suffix.starts_with("linear_attn.in_proj_qkv.") {
             2 * config.linear_num_key_heads as usize * config.linear_key_head_dim as usize
         } else {
             0

@@ -4,7 +4,12 @@ use eredu_checkpoint::{recipe::DerivedWeightRecipe as Recipe, store::TensorSelec
 /// Inverts tiled value-head storage into grouped key/value heads. `prefix` units
 /// on `axis` are unchanged (e.g. leading Q/K rows); every remaining head must be
 /// represented by complete storage units. Callers ensure encoded blocks do not
-/// straddle head boundaries before applying this byte-preserving permutation.
+/// straddle head boundaries before applying this byte-preserving permutation:
+/// when `axis` addresses packed GGML storage, a head slice whose width is not a
+/// multiple of the storage block size splits blocks and silently corrupts moved
+/// bytes. Family GGUF plans must decode such tensors to scalars first (see the
+/// qwen4_exp and qwen hybrid decode-list helpers) so this permutation addresses
+/// values.
 pub(crate) fn grouped_value_heads(
     input: Recipe,
     shape: &[usize],

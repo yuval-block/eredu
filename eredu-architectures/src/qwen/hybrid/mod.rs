@@ -41,9 +41,9 @@ pub(crate) use checkpoint::qwen3_next_global_sources;
 pub use checkpoint::{
     composite_safetensors_plan, conditional_load_time_quantization,
     conditional_projector_gguf_plan, conditional_unit_recipes, conditional_with_checkpoint_formats,
-    expert_recipes, expert_residency_catalog, gguf_plan, load_time_quantization,
-    qwen3_next_fused_recipes, safetensors_plan, static_recipes, translate_gguf_weight_name,
-    translate_vision_gguf_weight_name, unit_recipes,
+    expert_recipes, expert_residency_catalog, gguf_head_straddle_decode_list, gguf_plan,
+    load_time_quantization, qwen3_next_fused_recipes, safetensors_plan, static_recipes,
+    translate_gguf_weight_name, translate_vision_gguf_weight_name, unit_recipes,
 };
 pub use conditional::{
     ConditionalForwardContext, ConditionalInput, ConditionalKernel, ConditionalLayeredModel,

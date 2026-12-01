@@ -1200,6 +1200,9 @@ impl GgufArchitecturePlan {
         match &self.model {
             GgufModelConfig::NemotronLabsDiffusion(plan) => plan.prepared_checkpoint(),
             GgufModelConfig::Qwen4Exp(plan) => plan.text_plan().checkpoint(),
+            GgufModelConfig::QwenHybrid(args) => {
+                args.prepared_checkpoint.as_deref().unwrap_or(admitted)
+            }
             _ => admitted,
         }
     }

@@ -543,6 +543,10 @@ pub struct ParsedHybridConfig {
     pub video_token_id: Option<i32>,
     /// Optional retained shared vision construction scopes and invocation policy.
     pub vision: Option<std::sync::Arc<crate::qwen::vision::Declaration>>,
+    /// Header-only source projection retained from GGUF admission, with the
+    /// representation decisions (decoded-F32 tensors) admission selected.
+    /// `None` keeps the admitted checkpoint as opened.
+    pub(crate) prepared_checkpoint: Option<std::sync::Arc<eredu_gguf::Checkpoint>>,
 }
 
 /// Parses a shared projector GGUF with Qwen3.5 window-scheduled semantics.
@@ -700,6 +704,7 @@ pub fn model_args_from_config_value(
         text: HybridConfig::new(text).map_err(|e| invalid(e.to_string()))?,
         image_token_id: top.image_token_id,
         video_token_id: top.video_token_id,
+        prepared_checkpoint: None,
         vision: vision
             .map(|config| {
                 crate::qwen::vision::Declaration::new(config, "model.visual")
@@ -861,6 +866,7 @@ pub fn model_args_from_gguf_catalog(
         image_token_id: None,
         video_token_id: None,
         vision: None,
+        prepared_checkpoint: None,
     })
 }
 
